@@ -1,0 +1,438 @@
+# =============================================================================
+# 📊 DASHBOARD: Automation Activity Monitor
+# REVISION: R08 — 28 December 2026
+# Filename: dashboard/automation_activity_dashboard.yaml
+# =============================================================================
+#
+# 🧭 PURPOSE
+#   • Overview: 🔎 What Changed (20/36 columns) and ⚙️ Consistently Busy (16/36).
+#   • 🔬 Evidence dropdown under What Changed: supports, weakens or explains
+#     each flag, without repeating the figures already in the table.
+#   • Detailed Activity: 🤖 separate view with the ranking as supporting evidence.
+#
+# 🔗 REQUIREMENTS
+#   • automation_activity_monitor.yaml R09 or later.
+#   • Settings come from sensor.automation_activity_monitor_configuration.
+#   • HACS cards: Stack In Card and Expander Card.
+#
+# 🔬 HOW THE EVIDENCE IS JUDGED
+#   • Typical day = median (middle value) of the six preceding days.
+#   • ✅ Strong — clearly different from all six days, or a clean start or
+#     change part-way through them.
+#   • 🟡 Mixed  — some of the six days were similar, or the automation
+#     normally varies so much that today is not remarkable.
+#   • ⚠️ Weak   — an unusual day moved the average; today is near typical.
+#   • The verdict describes the pattern. It never adds or removes a flag.
+#
+# 📦 INSTALLATION / ROLLBACK
+#   • Replace everything in the dashboard's Raw configuration editor.
+#   • No restart is needed for the dashboard itself.
+#   • To undo R08 only, restore Dashboard R07; package R09 is unchanged.
+#
+# 📝 REVISION HISTORY
+#   • R04 — 28 Dec 2026: two-view layout, Help shortcut, Cumulative Share.
+#   • R05 — 28 Dec 2026: 🚨 show why a scan failed; 🩹 report skipped log
+#           lines; 🏷️ same automation names on every card.
+#   • R06 — 28 Dec 2026: 🎯 centre all number columns. Display only.
+#   • R07 — 28 Dec 2026: 🔬 Evidence dropdown for flagged automations.
+#           Flags, thresholds and package unchanged.
+#   • R08 — 28 Dec 2026: 🎨 evidence in one table, one row per automation;
+#           names link to traces; ⚖️ erratic automations now rated Mixed.
+# =============================================================================
+
+views:
+  - title: Overview
+    path: automation-activity
+    type: sections
+    max_columns: 3
+    header:
+      layout: start
+    badges:
+      - type: shortcut
+        tap_action:
+          action: navigate
+          navigation_path: /home/overview
+        icon: mdi:arrow-left-bold
+        text: Summaries
+      - type: shortcut
+        icon: mdi:help-circle-outline
+        text: Help & Definitions
+        tap_action:
+          action: perform-action
+          perform_action: script.automation_activity_monitor_help
+    sections:
+      - type: grid
+        column_span: 3
+        cards:
+          # -----------------------------------------------------------------
+          # 🔎 What Changed, with its 🔬 Evidence dropdown
+          # -----------------------------------------------------------------
+          - type: custom:stack-in-card
+            mode: vertical
+            grid_options:
+              columns: 20
+              rows: auto
+            cards:
+              # Shared policy with directional indicators
+              - type: markdown
+                title: 🔎 What changed
+                content: |-
+                  {# 🔧 Read the single authoritative configuration source #}
+                  {% set sensor = 'sensor.automation_activity_monitor' %}
+                  {% set config = 'sensor.automation_activity_monitor_configuration' %}
+
+                  {% if states(config) in ['unavailable', 'unknown'] or state_attr(config, 'configuration_valid') != true %}
+                  ⚠️ Monitoring configuration missing or invalid. Check the Automation Activity Monitor package.
+                  {% elif states(sensor) in ['unavailable', 'unknown'] %}
+                  ⏳ No scan result yet. Home Assistant may be starting, or the last scan timed out.
+                  {% elif not state_attr(sensor, 'data_valid') %}
+                  {% set reasons = {
+                    'log_missing': 'The audit log file was not found.',
+                    'log_unreadable': 'The audit log file cannot be read.',
+                    'invalid_log_records': 'Too many damaged lines in the audit log.',
+                    'clock_error': 'The scan could not read the system clock.',
+                    'log_read_error': 'The scan stopped while reading the audit log.'} %}
+                  🚨 **Activity scan failed.** {{ reasons.get(state_attr(sensor, 'data_status'), 'Unknown reason.') }}
+                  {% elif not state_attr(sensor, 'history_7d_ready') %}
+                  ⏳ Insufficient historical data for a 7-day comparison.
+                  {% else %}
+                  {% set surge_ratio = state_attr(config, 'surge_ratio') %}
+                  {% set drop_ratio = state_attr(config, 'drop_ratio') %}
+                  {% set min_difference = state_attr(config, 'min_difference') %}
+
+                  {# 📊 Retrieve activity statistics #}
+                  {% set total_now = states(sensor) | int(0) %}
+                  {% set total_before = (state_attr(sensor, 'total_7d') | int(0)) - total_now %}
+                  {% set rows = state_attr(sensor, 'automations') or [] %}
+
+                  {# 🚩 Compare each automation with its own six previous days #}
+                  {% set ns = namespace(found=[]) %}
+                  {% for row in rows %}
+                    {% set actual = row[1] %}
+                    {% set before = row[2] - row[1] %}
+                    {% set expected = before / 6 %}
+                    {% set difference = (actual - expected) | abs %}
+                    {% if difference >= min_difference %}
+                      {% if before == 0 %}
+                        {% set flag = '🆕' %}
+                      {% elif actual == 0 %}
+                        {% set flag = '⛔' %}
+                      {% elif actual >= expected * surge_ratio %}
+                        {% set flag = '🔺' %}
+                      {% elif actual <= expected * drop_ratio %}
+                        {% set flag = '🔻' %}
+                      {% else %}
+                        {% set flag = '' %}
+                      {% endif %}
+                      {% if flag %}
+                        {% set share_before = (before / total_before * 100) | round(1) if total_before > 0 else 0 %}
+                        {% set share_now = (actual / total_now * 100) | round(1) if total_now > 0 else 0 %}
+                        {% set activity_change = ((actual - expected) / expected * 100) if expected > 0 else none %}
+                        {% set ns.found = ns.found + [[difference, flag, row[0], expected | round | int, actual, share_before, share_now, activity_change]] %}
+                      {% endif %}
+                    {% endif %}
+                  {% endfor %}
+                  {% set steady = (rows | count) - (ns.found | count) %}
+
+                  {% if not rows %}
+                  ⚠️ No automation activity found in the last 7 days. Check the audit log.
+                  {% else %}
+                  Last 24 hours compared with the preceding 6 days
+
+                  {% if ns.found %}
+                  | Automation | Previous daily average | Last 24 hours | Activity Share |
+                  | :--- | :---: | :---: | :---: |
+                  {% for item in ns.found | sort(attribute=0, reverse=true) -%}
+                  | {{ item[1] }} {{ (state_attr(item[2], 'friendly_name') or (item[2] | replace('automation.', '') | replace('_', ' ') | title)) | replace('|', '&#124;') }}<br>**{{ '{:+.0f}%'.format(item[7]) if item[7] is not none else 'New activity' }}** | {{ '{:,}'.format(item[3]) }} | {{ '{:,}'.format(item[4]) }} | {{ item[5] }}%&nbsp;→&nbsp;{{ item[6] }}% |
+                  {% endfor %}
+
+                  ✅ {{ steady }} others: no significant change
+                  {% else %}
+                  ✅ All {{ steady }} automations: no significant change
+                  {% endif %}
+
+                  ---
+
+                  🔺 Increased · 🔻 Decreased · 🆕 Newly observed · ⛔ No recent runs
+
+                  {% set skipped = state_attr(sensor, 'skipped_lines') | int(0) %}
+                  {% if skipped > 0 %}
+                  🩹 Damaged audit log lines skipped: {{ skipped }}
+                  {% endif %}
+
+                  {% endif %}
+                  {% endif %}
+              #-----------------------------------
+              # START: 🔬 Evidence dropdown
+              #-----------------------------------
+              - type: custom:expander-card
+                title: 🔬 Evidence
+                title-card:
+                  type: heading
+                  heading: 🔬 Evidence
+                  heading_style: subtitle
+                title-card-clickable: true
+                title-card-button-overlay: true
+                expanded: false
+                auto-close: 60
+                auto-close-reset-on-interaction: true
+                auto-close-pause-on-hover: true
+                close-on-outside-click: true
+                cards:
+                  - type: markdown
+                    # 🎨 No inner frame: the dropdown already has one.
+                    text_only: true
+                    content: |-
+                      {# 🔧 Read the same activity data and settings as the table above #}
+                      {% set sensor = 'sensor.automation_activity_monitor' %}
+                      {% set config = 'sensor.automation_activity_monitor_configuration' %}
+                      {% if states(sensor) in ['unavailable', 'unknown'] or not state_attr(sensor, 'data_valid') or
+                            not state_attr(sensor, 'history_7d_ready') or state_attr(config, 'configuration_valid') != true %}
+                      ⏳ Evidence is not available until the table above has valid data.
+                      {% else %}
+                      {% set surge = state_attr(config, 'surge_ratio') %}
+                      {% set drop = state_attr(config, 'drop_ratio') %}
+                      {% set min_difference = state_attr(config, 'min_difference') %}
+                      {% set scanned = as_datetime(state_attr(sensor, 'last_updated'), none) %}
+
+                      {# 🚩 Same flag rules as the What Changed table; keep the two in step #}
+                      {% set ns = namespace(found=[]) %}
+                      {% for row in state_attr(sensor, 'daily_counts') or [] %}
+                        {% set actual = row[1] %}
+                        {% set before = row[2:] | sum %}
+                        {% set average = before / 6 %}
+                        {% set difference = (actual - average) | abs %}
+                        {% if difference >= min_difference and (before == 0 or actual == 0 or
+                              actual >= average * surge or actual <= average * drop) %}
+                          {% set flag = '🆕' if before == 0 else '⛔' if actual == 0 else '🔺' if actual > average else '🔻' %}
+                          {% set ns.found = ns.found + [[difference, flag, row]] %}
+                        {% endif %}
+                      {% endfor %}
+
+                      {% if not ns.found %}
+                      ✅ Nothing is flagged, so there is no evidence to show.
+                      {% else %}
+                      | Automation | {% for n in range(6, -1, -1) %}{% if scanned %}{% set d = as_local(scanned) - timedelta(days=n) %}{{ d.strftime('%-d %b' if n in [0, 6] or d.day == 1 else '%-d') }}{% else %}{{ 'Last 24 h' if n == 0 else '−' ~ n ~ ' d' }}{% endif %} | {% endfor +%}
+                      | :--- | {% for n in range(7) %}:---: | {% endfor +%}
+                      {% for item in ns.found | sort(attribute=0, reverse=true) -%}
+                        {% set flag = item[1] -%}
+                        {% set id = item[2][0] -%}
+                        {% set actual = item[2][1] -%}
+                        {% set days = item[2][2:] -%}
+                        {% set typical = days | median -%}
+                        {% set up = actual > typical -%}
+
+                        {# 📏 Which earlier days were already at the new level? (newest first) -#}
+                        {% set level = ([typical * surge, min_difference, (actual + typical) / 2] | max) if up else typical * drop -%}
+                        {% set e = namespace(same=0, streak=0, unbroken=true, first=0, gap=false) -%}
+                        {% for d in days -%}
+                          {% if (up and d >= level) or (not up and d <= level) -%}
+                            {% set e.same = e.same + 1 -%}
+                            {% if e.unbroken %}{% set e.streak = e.streak + 1 %}{% endif -%}
+                          {% else -%}
+                            {% set e.unbroken = false -%}
+                          {% endif -%}
+                          {% if d > 0 -%}
+                            {% if e.first != loop.index0 %}{% set e.gap = true %}{% endif -%}
+                            {% set e.first = loop.index -%}
+                          {% endif -%}
+                        {% endfor -%}
+                        {% set differs = (actual - typical) | abs >= min_difference and
+                          (typical == 0 or actual == 0 or actual >= typical * surge or actual <= typical * drop) -%}
+
+                        {# 🎢 Does it normally swing so much that today is not remarkable? -#}
+                        {% set usual = days[e.streak:] or days -%}
+                        {% set low = usual | min -%}
+                        {% set high = usual | max -%}
+                        {% set erratic = high >= low * surge and not
+                          (actual >= high * surge if up else (low > 0 and actual <= low * drop)) -%}
+
+                        {# ⚖️ Verdict: test the claim against the individual days -#}
+                        {% set back = e.first if flag == '🔺' and not e.gap and e.first <= 4 else e.streak -%}
+                        {% set date = (as_local(scanned) - timedelta(days=back)).strftime('%-d %b') if scanned else '−' ~ back ~ ' d' -%}
+                        {% if flag == '🆕' -%}
+                          {% set verdict = '✅ Strong: no runs in the six days before' -%}
+                        {% elif flag == '🔺' and not e.gap and e.first <= 4 -%}
+                          {% set verdict = '✅ Strong: no runs before ' ~ date -%}
+                        {% elif not differs -%}
+                          {% set verdict = '⚠️ Weak: a typical day was about ' ~ '{:,}'.format(typical | round | int) -%}
+                        {% elif e.same > e.streak -%}
+                          {% set verdict = '🟡 Mixed: ' ~ e.same ~ ' of the six days before ' ~ ('was' if e.same == 1 else 'were') ~ ' similar' -%}
+                        {% elif erratic -%}
+                          {% set verdict = '🟡 Mixed: varies a lot, ' ~ '{:,}'.format(low) ~ ' to ' ~ '{:,}'.format(high) ~ ' a day' -%}
+                        {% elif e.streak > 0 -%}
+                          {% set verdict = '✅ Strong: the change began by ' ~ date -%}
+                        {% else -%}
+                          {% set verdict = '✅ Strong: ' ~ ('higher' if up else 'lower') ~ ' than all six days before' -%}
+                        {% endif -%}
+
+                        {# 🏷️ Name, traces link, and status only when something needs attention -#}
+                        {% set name = (state_attr(id, 'friendly_name') or (id | replace('automation.', '') | replace('_', ' ') | title)) | replace('|', '&#124;') -%}
+                        {% set trace_id = state_attr(id, 'id') -%}
+                        {% set last = state_attr(id, 'last_triggered') -%}
+                        {% set note = '' if states(id) == 'on' else '<br>🔌 **Switched off**' if states(id) == 'off' else '<br>❓ Not found: renamed, removed or unavailable' -%}
+                        {% set note = note ~ ('<br>🕐 Last run ' ~ relative_time(last) ~ ' ago' if last and (actual == 0 or states(id) == 'off') else '') -%}
+                        | {% if trace_id %}<a href="/config/automation/trace/{{ trace_id }}">{{ name }}</a>{% else %}{{ name }}{% endif %}<br>{{ verdict }}{{ note }} | {% for d in days | reverse %}{{ '{:,}'.format(d) }} | {% endfor %}**{{ '{:,}'.format(actual) }}** |
+                      {% endfor %}
+
+                      <small>Runs per 24 hours{% if scanned %}, each ending at {{ as_local(scanned).strftime('%H:%M') }}{% endif %}. Click a name to open its traces.</small>
+                      {% endif %}
+                      {% endif %}
+              #-----------------------------------
+              # STOP: 🔬 Evidence dropdown
+              #-----------------------------------
+
+          # Shared policy with cumulative share
+          - type: markdown
+            title: ⚙️ Consistently Busy
+            grid_options:
+              columns: 16
+              rows: auto
+            content: |-
+              {# 🔧 Read the single authoritative configuration source #}
+              {% set sensor = 'sensor.automation_activity_monitor' %}
+              {% set config = 'sensor.automation_activity_monitor_configuration' %}
+
+              {% if states(config) in ['unavailable', 'unknown'] or state_attr(config, 'configuration_valid') != true %}
+              ⚠️ Monitoring configuration missing or invalid. Check the Automation Activity Monitor package.
+              {% elif states(sensor) in ['unavailable', 'unknown'] %}
+              ⏳ No scan result yet. Home Assistant may be starting, or the last scan timed out.
+              {% elif not state_attr(sensor, 'data_valid') %}
+              {% set reasons = {
+                'log_missing': 'The audit log file was not found.',
+                'log_unreadable': 'The audit log file cannot be read.',
+                'invalid_log_records': 'Too many damaged lines in the audit log.',
+                'clock_error': 'The scan could not read the system clock.',
+                'log_read_error': 'The scan stopped while reading the audit log.'} %}
+              🚨 **Activity scan failed.** {{ reasons.get(state_attr(sensor, 'data_status'), 'Unknown reason.') }}
+              {% elif not state_attr(sensor, 'history_7d_ready') %}
+              ⏳ Insufficient historical data for a 7-day comparison.
+              {% else %}
+              {% set surge_ratio = state_attr(config, 'surge_ratio') %}
+              {% set drop_ratio = state_attr(config, 'drop_ratio') %}
+              {% set min_difference = state_attr(config, 'min_difference') %}
+
+              {# ⚙️ Read the derived threshold and busy-day requirement from the configuration #}
+              {% set min_daily_runs = state_attr(config, 'min_daily_runs') %}
+              {% set min_busy_days = state_attr(config, 'min_busy_days') %}
+
+              {# 📊 Retrieve daily activity statistics #}
+              {% set daily = state_attr(sensor, 'daily_counts') or [] %}
+              {% set total_7d = state_attr(sensor, 'total_7d') | int(0) %}
+              {% set ns = namespace(found=[], cumulative_runs=0) %}
+
+              {# 🔎 Identify consistently busy, non-anomalous automations #}
+              {% for row in daily %}
+                {% set actual = row[1] %}
+                {% set previous = (row[2:] | sum) / 6 %}
+                {% set weekly = row[1:] | sum %}
+                {% set average = weekly / 7 %}
+                {% set busy_days = row[1:] | select('ge', min_daily_runs) | list | count %}
+                {% set difference = (actual - previous) | abs %}
+                {% set changed = difference >= min_difference and
+                  (previous == 0 or actual == 0 or
+                  actual >= previous * surge_ratio or
+                  actual <= previous * drop_ratio) %}
+                {% if busy_days >= min_busy_days and actual >= min_daily_runs and not changed %}
+                  {% set share = (weekly / total_7d * 100) | round(1) if total_7d > 0 else 0 %}
+                  {% set ns.found = ns.found + [[weekly, row[0], average, busy_days, share]] %}
+                {% endif %}
+              {% endfor %}
+
+              At least {{ min_daily_runs }} runs per day on {{ min_busy_days }} of the last 7 days.
+
+              {% if ns.found %}
+              | Automation | Daily average | Busy days | Activity Share | Cumulative Share |
+              | :--- | :---: | :---: | :---: | :---: |
+              {% for item in ns.found | sort(attribute=0, reverse=true) -%}
+              {% set ns.cumulative_runs = ns.cumulative_runs + item[0] -%}
+              | {{ (state_attr(item[1], 'friendly_name') or (item[1] | replace('automation.', '') | replace('_', ' ') | title)) | replace('|', '&#124;') }} | {{ '{:,}'.format(item[2] | round | int) }} | {{ item[3] }}/7 | {{ item[4] }}% | {{ (ns.cumulative_runs / total_7d * 100) | round(1) if total_7d > 0 else 0 }}% |
+              {% endfor %}
+
+              **⚙️ Consistently busy automations:** {{ ns.found | count }}
+              {% else %}
+              ✅ No automations currently meet the consistently busy criteria.
+              {% endif %}
+
+              ---
+
+              High execution frequency does not necessarily indicate inefficiency.
+
+              {% endif %}
+
+  - title: Detailed Activity
+    path: detailed-activity
+    type: sections
+    max_columns: 2
+    header:
+      layout: start
+    badges:
+      - type: shortcut
+        tap_action:
+          action: navigate
+          navigation_path: /home/overview
+        icon: mdi:arrow-left-bold
+        text: Summaries
+      - type: shortcut
+        icon: mdi:help-circle-outline
+        text: Help & Definitions
+        tap_action:
+          action: perform-action
+          perform_action: script.automation_activity_monitor_help
+    sections:
+      - type: grid
+        column_span: 2
+        cards:
+          # Overall activity ranking
+          - type: markdown
+            title: 🤖 Automation Runs
+            grid_options:
+              columns: 24
+              rows: auto
+            content: |-
+              {# 🔧 CONFIGURATION #}
+              {% set display_limit = 15 %}
+              {% set rank_by = '24h' %}
+
+              {# 📊 Retrieve activity statistics #}
+              {% set sensor = 'sensor.automation_activity_monitor' %}
+              {% set total_24h = states(sensor) | int(0) %}
+              {% set total_7d = state_attr(sensor, 'total_7d') | int(0) %}
+              {% set all_rows = state_attr(sensor, 'automations') or [] %}
+              {% set rows = all_rows | sort(attribute=(2 if rank_by == '7d' else 1), reverse=true) %}
+
+              {# 🧮 Initialise cumulative counters #}
+              {% set ns = namespace(cum_24h=0, cum_7d=0) %}
+
+              {% if states(sensor) in ['unavailable', 'unknown'] %}
+              ⏳ No scan result yet. Home Assistant may be starting, or the last scan timed out.
+              {% elif not state_attr(sensor, 'data_valid') %}
+              {% set reasons = {
+                'log_missing': 'The audit log file was not found.',
+                'log_unreadable': 'The audit log file cannot be read.',
+                'invalid_log_records': 'Too many damaged lines in the audit log.',
+                'clock_error': 'The scan could not read the system clock.',
+                'log_read_error': 'The scan stopped while reading the audit log.'} %}
+              🚨 **Activity scan failed.** {{ reasons.get(state_attr(sensor, 'data_status'), 'Unknown reason.') }}
+              {% else %}
+              **⚡ Runs in 24 hours:** {{ total_24h }}
+
+              **📅 Runs in 7 days:** {{ total_7d }}
+
+              **🏆 Displaying:** Top {{ [display_limit, rows | count] | min }} of {{ rows | count }} automations active in the last 7 days
+
+              ---
+
+              | Rank | Automation | Runs 24 Hr | 24 Hr Share | 24 Hr Cum. % | 7 Day Cum. % |
+              | :---: | :--- | :---: | :---: | :---: | :---: |
+              {% for row in rows[:display_limit] -%}
+                {% set ns.cum_24h = ns.cum_24h + row[1] -%}
+                {% set ns.cum_7d = ns.cum_7d + row[2] -%}
+                | {{ loop.index }} | {{ (state_attr(row[0], 'friendly_name') or (row[0] | replace('automation.', '') | replace('_', ' ') | title)) | replace('|', '&#124;') }} | {{ row[1] }} | {{ (row[1] / total_24h * 100) | round(1) if total_24h > 0 else 0 }}% | {{ (ns.cum_24h / total_24h * 100) | round(1) if total_24h > 0 else 0 }}% | {{ (ns.cum_7d / total_7d * 100) | round(1) if total_7d > 0 else 0 }}% |
+              {% endfor %}
+
+              ---
+
+              **➕ Runs not shown:** {{ total_24h - ns.cum_24h }} in 24 hours, {{ total_7d - ns.cum_7d }} in 7 days
+              {% endif %}
+

@@ -1,0 +1,519 @@
+# =============================================================================
+# 🤖 PACKAGE: Automation Activity Monitor
+# REVISION: R10 — 28 December 2026
+# DEPLOY AS: /config/packages/automation_activity_monitor.yaml
+# =============================================================================
+#
+# 🧭 PURPOSE
+#   • Observe automation execution events and identify changes in activity.
+#   • Count recorded runs in rolling 24-hour and 7-day windows.
+#   • Provide seven daily buckets for identifying consistently busy automations.
+#   • Distinguish missing/unreadable or malformed data from zero activity.
+#   • Publish one read-only source of behavioural detection thresholds.
+#   • Provide on-demand, dynamically generated dashboard help.
+#
+# 🔗 REQUIRED ENTITY
+#   • notify.file_7 — existing file notification target.
+#
+# 🏷️ ENTITIES CREATED / RETAINED
+#   • automation.automation_activity_audit_log_all_runs
+#   • sensor.automation_activity_monitor
+#   • sensor.automation_activity_monitor_configuration (read-only)
+#   • script.automation_activity_monitor_help (new, on-demand)
+#
+# 📁 LOG FILE
+#   • /config/z_file_notifications/automation_activity_audit.log
+#   • Existing format retained; no migration or deletion of history.
+#   • The standard notification header, dashed separator and blank lines
+#     are deliberately ignored.
+#   • 🩹 A few damaged lines (e.g. cut off by a power loss) are skipped and
+#     reported; they no longer stop the monitor.
+#
+# 📊 SENSOR CONTRACT (R03-compatible)
+#   • State: total runs in the most recent 24 hours, or -1 when the scan
+#     failed. -1 is an error marker, never a run count; check data_valid.
+#   • total_7d: total runs in the most recent 7 days.
+#   • automations: [entity_id, runs_24h, runs_7d] for every observed ID
+#     in the 7-day window, sorted by 24h, then 7d, then entity ID.
+#   • daily_counts: [entity_id, day0, day1, day2, day3, day4, day5, day6].
+#     day0 = latest 24 hours; day1 = preceding 24 hours, etc.
+#     Each row's seven buckets sum to its runs_7d value.
+#     An empty bucket means no recorded events, not proof of uptime.
+#   • oldest_record / newest_record: first/last observed valid timestamp.
+#   • history_days: number of calendar dates with observed valid records
+#     across the entire retained log (not necessarily consecutive/full days).
+#   • history_7d_ready: oldest record reaches the 7-day cutoff.
+#     This verifies observed span only, not uninterrupted logging.
+#   • valid_records: valid records through the snapshot time, entire log.
+#   • ignored_lines: recognised headers, separators and blank lines.
+#   • invalid_records / unrecognised_lines: unexpected input counters.
+#   • skipped_lines: the two counters above added together.
+#   • after_snapshot_records: valid records later than the scan's snapshot.
+#   • data_valid: true when the read and structural checks succeed.
+#   • data_status: ok, ok_lines_skipped, empty_log, invalid_log_records,
+#     log_missing, log_unreadable, clock_error or log_read_error.
+#   • 🚨 The sensor stays available after a failed scan, because Home
+#     Assistant hides the attributes (and the reason) when it is unavailable.
+#   • last_updated: timestamp of this successful structurally valid scan;
+#     null on failure. It does not persist an earlier successful timestamp.
+#
+# ⏱️ TIME AND DATA QUALITY
+#   • One snapshot time and one pass through the log every 5 minutes.
+#   • Window boundaries are inclusive at the start; adjacent buckets do
+#     not overlap. Events later than the snapshot are deferred.
+#   • The existing log uses local timestamps without UTC offsets.
+#     Results near daylight-saving transitions can differ from true
+#     elapsed 24-hour counts. A UTC log migration is deliberately deferred.
+#   • An automation_triggered event is not proof of successful completion.
+#     The audit automation itself is excluded; queues can overflow.
+#   • An empty readable log is valid zero data but lacks historical coverage.
+#   • 🩹 Skipped lines are tolerated up to 20, or 0.1% of valid records if
+#     that is higher. Beyond that the scan is rejected.
+#   • ⚡ Records older than 7 days are only date-checked and counted, to keep
+#     the scan fast. Records inside the 7 days are fully validated.
+#   • A timeout or HA interruption can prevent a new sample; check refresh
+#     age rather than assuming an older state is current.
+#
+# 🎛️ CONFIGURATION POLICY (R05, see template sensor below)
+#   • Edit the five settings only in the template sensor's attributes block.
+#   • min_daily_runs is calculated from busy_interval_minutes:
+#     ceil((24 hours/day × 60 minutes/hour) / minutes/interval).
+#     Round upward if the interval does not divide evenly into 1440 minutes.
+#   • The state is the policy schema revision; configuration_valid reports
+#     validation. Dashboard consumers must not substitute local defaults.
+#   • Valid settings: whole-minute interval 1–1440, busy days 1–7,
+#     surge ratio > 1, drop ratio strictly between 0 and 1, and
+#     non-negative integer minimum run difference.
+#   • Configuration is independent of the activity log and has no writable
+#     dashboard controls. Reload Template entities or restart after editing.
+#   • Both behavioural cards consume these attributes directly. The ranking
+#     card's display_limit and rank_by remain local presentation settings.
+#   • The Help script reads these same settings; no duplicate thresholds.
+#   • Use with Dashboard R08 or later, which adds the 🔬 Evidence dropdown.
+#   • Help sections follow dashboard card order (What Changed, Consistently
+#     Busy, Automation Runs), with general guidance before and after.
+#
+# 📦 INSTALLATION / ROLLBACK
+#   1. Back up the current R09 package.
+#   2. Replace that package with this file using its original deployment name.
+#      Do not install R09 and R10 side by side.
+#   3. Use log cleanup R02 or later (keeps 60 days). R01 kept only 10 days.
+#   4. Validate Home Assistant configuration, then restart.
+#   5. Verify both sensor entities and open Help & Definitions again.
+#   6. Rollback: restore package R09. Dashboard R08 remains unchanged.
+#      The log format remains unchanged.
+#
+# 🧪 ACCEPTANCE
+#   • Neither the automation entity nor sensor entity ID should change.
+#   • data_valid = true; data_status = ok for a healthy populated log
+#     (ok_lines_skipped if damaged lines were found).
+#   • history_7d_ready = true for the observed existing history.
+#   • invalid_records = 0; unrecognised_lines = 0 for the current log format.
+#   • State = sum of day0 counts; total_7d = sum of all seven buckets.
+#   • Verify last_updated advances and both behavioural cards render.
+#   • Help shortcut creates/updates one persistent notification with the same
+#     notification ID; verify the displayed values match the live policy.
+#   • Configuration sensor: configuration_valid = true, interval = 5,
+#     min_daily_runs = 288, busy days = 6, surge = 2.0, drop = 0.5,
+#     minimum difference = 50. Both cards must use the same policy.
+#
+# 📝 REVISION HISTORY
+#   • R01 — 16 Jun 2026: initial catch-all activity audit.
+#   • R02 — 14 Dec 2026: daily sorting and alphabetical tie-break.
+#   • R03 — 27 Dec 2026: rolling 24h/7d counts.
+#   • R04 — 28 Dec 2026: rolling daily bins, historical coverage,
+#           validation, error handling and snapshot metadata.
+#   • R05 — 28 Dec 2026: read-only shared configuration policy sensor;
+#           audit writer and command-line activity calculations unchanged.
+#   • R06 — 28 Dec 2026: dynamic Help & Definitions script; dashboard R03
+#           adds the Help shortcut and cumulative activity share column.
+#   • R07 — 28 Dec 2026: Help documentation reordered to match Dashboard R04;
+#           no changes to calculation logic, configuration, badge or dashboard.
+#   • R08 — 28 Dec 2026: define all consistently busy eligibility criteria
+#           before the column definitions; remove duplicated explanation.
+#   • R09 — 28 Dec 2026: 🩹 tolerate a few damaged log lines; 🚨 keep the
+#           sensor available so failure reasons can be shown; ⚡ faster scan
+#           of older records. Settings, thresholds and log format unchanged.
+#   • R10 — 28 Dec 2026: ❔ Help explains the 🔬 Evidence dropdown and its
+#           verdicts. No change to logging, counting or settings.
+# =============================================================================
+
+# 📝 AUTOMATION: Preserve the existing audit writer and format.
+automation:
+  - alias: Automation Activity Audit - Log All Runs
+    id: automation_activity_audit_log_all_runs
+    mode: queued
+    max: 100
+
+    triggers:
+      - trigger: event
+        event_type: automation_triggered
+
+    # 🔁 Exclude the logger itself to prevent recursive event logging.
+    conditions:
+      - condition: template
+        value_template: "{{ trigger.event.data.entity_id != this.entity_id }}"
+
+    actions:
+      - action: notify.send_message
+        target:
+          entity_id: notify.file_7
+        data:
+          message: >-
+            {{ now().strftime('%Y-%m-%d %H:%M:%S') }}
+            | entity_id={{ trigger.event.data.entity_id | default('unknown') }}
+            | name={{ trigger.event.data.name | default('unknown') }}
+
+
+# 📊 SENSOR: Rolling activity, daily buckets and scan diagnostics.
+command_line:
+  - sensor:
+      name: Automation Activity Monitor
+      unique_id: ha_automation_activity_monitor
+      icon: mdi:chart-bar
+      unit_of_measurement: runs
+      scan_interval: 300
+      command_timeout: 30
+      command: |-
+        # 🔧 Single source for the log path.
+        log="/config/z_file_notifications/automation_activity_audit.log"
+        export LC_ALL=C
+
+        # 🚨 Emit explicit invalid JSON data, never a successful zero.
+        fail() {
+          printf '{"total_24h":null,"total_7d":null,"automations":[],"daily_counts":[],"oldest_record":null,"newest_record":null,"history_days":null,"history_7d_ready":false,"valid_records":null,"ignored_lines":null,"invalid_records":null,"unrecognised_lines":null,"skipped_lines":null,"after_snapshot_records":null,"data_valid":false,"data_status":"%s","last_updated":null}\n' "$1"
+          exit 0
+        }
+
+        [ -e "$log" ] || fail log_missing
+        [ -f "$log" ] && [ -r "$log" ] || fail log_unreadable
+
+        # ⏱️ Calculate all seven boundaries from one captured epoch.
+        epoch=$(date +%s) || fail clock_error
+        anchor=$(date -d "@$epoch" '+%Y-%m-%d %H:%M:%S') || fail clock_error
+        updated=$(date -d "@$epoch" '+%Y-%m-%dT%H:%M:%S%z') || fail clock_error
+        cutoffs=""
+        for n in 1 2 3 4 5 6 7; do
+          cutoff=$(date -d "@$((epoch - n * 86400))" '+%Y-%m-%d %H:%M:%S') || fail clock_error
+          cutoffs="${cutoffs}${cutoffs:+,}${cutoff}"
+        done
+
+        # 🔍 Scan once; capture awk output and its actual exit status.
+        result=$(awk -v anchor="$anchor" -v updated="$updated" -v cutoffs="$cutoffs" '
+          BEGIN {
+            split(cutoffs, cut, ",")
+            week = cut[7]
+          }
+
+          {
+            # ⚡ Usual layout: timestamp in columns 1-19, then the entity ID.
+            if (substr($0, 20, 13) == " | entity_id=") {
+              stamp = substr($0, 1, 19)
+              rest = substr($0, 33)
+            } else if ((p = index($0, " | entity_id=")) > 19) {
+              # 🕒 Timestamp preceded by other text (File timestamps enabled).
+              stamp = substr($0, p - 19, 19)
+              rest = substr($0, p + 13)
+            } else if ($0 ~ /^Home Assistant notifications \(Log started: / || $0 ~ /^-+$/ || $0 ~ /^[[:space:]]*$/) {
+              # 📄 Standard header, separator and blank lines.
+              ignored++
+              next
+            } else {
+              unrecognised++
+              next
+            }
+
+            # 📅 Check each new date once, not on every line.
+            day = substr(stamp, 1, 10)
+            if (day != last_day) {
+              if (day !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/) {
+                invalid++
+                next
+              }
+              last_day = day
+            }
+
+            # ⚡ Older than 7 days: count it for coverage, then move on.
+            if (stamp < week) {
+              valid++
+              observed[day] = 1
+              if (oldest == "" || stamp < oldest) oldest = stamp
+              if (stamp > newest) newest = stamp
+              next
+            }
+
+            # ✅ Inside the 7 days: validate the time, entity ID and ending.
+            n = index(rest, " | name=")
+            id = substr(rest, 1, n - 1)
+            if (n && !(id in known)) known[id] = (id ~ /^automation[.][a-z0-9_]+$/)
+            if (!n || !known[id] ||
+                substr(stamp, 11) !~ /^ [0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) {
+              invalid++
+              next
+            }
+
+            # A concurrent append after the snapshot belongs to a later scan.
+            if (stamp > anchor) {
+              after_snapshot++
+              next
+            }
+
+            valid++
+            observed[day] = 1
+            if (oldest == "" || stamp < oldest) oldest = stamp
+            if (stamp > newest) newest = stamp
+
+            # First matching boundary defines a distinct rolling 24h bucket.
+            for (k = 1; k <= 7; k++) {
+              if (stamp >= cut[k]) {
+                bins[id, k]++
+                runs7[id]++
+                if (k == 1) runs1[id]++
+                break
+              }
+            }
+          }
+
+          END {
+            for (d in observed) history_days++
+            for (id in runs7) ids[++count] = id
+
+            # Stable R03 ranking: 24h descending, 7d descending, ID ascending.
+            for (i = 2; i <= count; i++) {
+              key = ids[i]
+              j = i - 1
+              while (j >= 1 &&
+                     (runs1[ids[j]] < runs1[key] ||
+                      (runs1[ids[j]] == runs1[key] && runs7[ids[j]] < runs7[key]) ||
+                      (runs1[ids[j]] == runs1[key] && runs7[ids[j]] == runs7[key] && ids[j] > key))) {
+                ids[j+1] = ids[j]
+                j--
+              }
+              ids[j+1] = key
+            }
+
+            # Build compact backward-compatible arrays and new daily buckets.
+            for (i = 1; i <= count; i++) {
+              id = ids[i]
+              t1 += runs1[id]
+              t7 += runs7[id]
+              sep = (i > 1 ? "," : "")
+              rows = rows sep sprintf("[\"%s\",%d,%d]", id, runs1[id], runs7[id])
+              daily = daily sep sprintf("[\"%s\"", id)
+              for (k = 1; k <= 7; k++) {
+                daily = daily sprintf(",%d", bins[id, k])
+              }
+              daily = daily "]"
+            }
+
+            # 🩹 Accept a few damaged lines; reject the scan if there are many.
+            skipped = invalid + unrecognised
+            limit = valid * 0.001
+            if (limit < 20) limit = 20
+            healthy = (skipped == 0 || (skipped <= limit && skipped <= valid))
+            ready = (oldest != "" && oldest <= cut[7])
+            status = (!healthy ? "invalid_log_records" : (!valid ? "empty_log" : (skipped ? "ok_lines_skipped" : "ok")))
+
+            printf "{\"total_24h\":%s,\"total_7d\":%s,", (healthy ? sprintf("%d",t1) : "null"), (healthy ? sprintf("%d",t7) : "null")
+            printf "\"automations\":[%s],\"daily_counts\":[%s],", (healthy ? rows : ""), (healthy ? daily : "")
+            printf "\"oldest_record\":%s,\"newest_record\":%s,", (oldest != "" ? "\"" oldest "\"" : "null"), (newest != "" ? "\"" newest "\"" : "null")
+            printf "\"history_days\":%d,\"history_7d_ready\":%s,", history_days, (healthy && ready ? "true" : "false")
+            printf "\"valid_records\":%d,\"ignored_lines\":%d,\"invalid_records\":%d,\"unrecognised_lines\":%d,\"skipped_lines\":%d,\"after_snapshot_records\":%d,", valid, ignored, invalid, unrecognised, skipped, after_snapshot
+            printf "\"data_valid\":%s,\"data_status\":\"%s\",\"last_updated\":%s}\n", (healthy ? "true" : "false"), status, (healthy ? "\"" updated "\"" : "null")
+          }
+        ' "$log") || fail log_read_error
+
+        [ -n "$result" ] || fail log_read_error
+        printf '%s\n' "$result"
+
+      # 🚨 -1 marks a failed scan. Do not add an availability template here:
+      # it would hide data_status exactly when it is needed.
+      value_template: "{{ value_json.total_24h if value_json.data_valid else -1 }}"
+      json_attributes:
+        - total_7d
+        - automations
+        - daily_counts
+        - oldest_record
+        - newest_record
+        - history_days
+        - history_7d_ready
+        - valid_records
+        - ignored_lines
+        - invalid_records
+        - unrecognised_lines
+        - skipped_lines
+        - after_snapshot_records
+        - data_valid
+        - data_status
+        - last_updated
+
+
+# =============================================================================
+# 🎛️ CONFIGURATION: Single authoritative source for behavioural thresholds
+# =============================================================================
+# Edit only the five values in the CONFIGURATION block.
+# The entire attributes map is rendered from one template, so the derived
+# minimum run count cannot diverge from the interval or the dashboard help.
+# No automation, timer, input_number or UI control is required.
+template:
+  - sensor:
+      - name: Automation Activity Monitor Configuration
+        unique_id: dee12eab-e7f2-40d5-899d-287199a972e9
+        icon: mdi:tune-variant
+        # Policy schema version; this is not a health or execution counter.
+        state: "R01"
+        attributes: >-
+          {# 🔧 CONFIGURATION — edit these values only #}
+          {% set busy_interval_minutes = 5 %}
+          {% set min_busy_days = 6 %}
+          {% set surge_ratio = 2.0 %}
+          {% set drop_ratio = 0.5 %}
+          {% set min_difference = 50 %}
+
+          {# ✅ Validate policy; invalid values must not become defaults #}
+          {% set configuration_valid =
+            busy_interval_minutes is integer and 1 <= busy_interval_minutes <= 1440 and
+            min_busy_days is integer and 1 <= min_busy_days <= 7 and
+            surge_ratio is number and surge_ratio is not boolean and surge_ratio > 1 and
+            drop_ratio is number and drop_ratio is not boolean and 0 < drop_ratio < 1 and
+            min_difference is integer and min_difference >= 0 %}
+
+          {# 🧮 (24 hours/day × 60 minutes/hour) ÷ minutes/interval #}
+          {% set min_daily_runs = ((24 * 60 / busy_interval_minutes) | round(0, 'ceil') | int)
+            if configuration_valid else none %}
+
+          {{ dict(
+            configuration_valid=configuration_valid,
+            busy_interval_minutes=busy_interval_minutes,
+            min_daily_runs=min_daily_runs,
+            min_busy_days=min_busy_days,
+            surge_ratio=surge_ratio,
+            drop_ratio=drop_ratio,
+            min_difference=min_difference
+          ) }}
+
+
+# =============================================================================
+# ❔ HELP SCRIPT: On-demand educational dashboard documentation
+# =============================================================================
+# The dashboard shortcut invokes this script. The fixed notification ID
+# replaces an existing Help notification rather than creating duplicates.
+# No periodic trigger or separate writable configuration is introduced.
+script:
+  automation_activity_monitor_help:
+    alias: Automation Activity Monitor — Help & Definitions
+    icon: mdi:help-circle-outline
+    mode: single
+    sequence:
+      - action: persistent_notification.create
+        data:
+          title: Automation Activity Monitor — Help & Definitions
+          notification_id: automation_activity_monitor_help
+          message: |-
+            {# 📖 Read current values from the shared policy; do not duplicate defaults. #}
+            {% set config = 'sensor.automation_activity_monitor_configuration' %}
+            {% if states(config) in ['unknown', 'unavailable'] or state_attr(config, 'configuration_valid') != true %}
+            ⚠️ **Configuration unavailable or invalid.** Check the Automation Activity Monitor package before interpreting activity thresholds. No default values have been substituted.
+            {% else %}
+            {% set interval = state_attr(config, 'busy_interval_minutes') %}
+            {% set minimum = state_attr(config, 'min_daily_runs') %}
+            {% set days = state_attr(config, 'min_busy_days') %}
+            {% set surge = state_attr(config, 'surge_ratio') %}
+            {% set drop = state_attr(config, 'drop_ratio') %}
+            {% set difference = state_attr(config, 'min_difference') %}
+            {% set increase_pct = (surge - 1) * 100 %}
+            {% set decrease_pct = (1 - drop) * 100 %}
+
+            ## What is being measured?
+
+            An automation run is a recorded execution event. The monitor counts events; it does not measure CPU usage, how long a run took, or whether the automation completed successfully.
+
+            The **last 24 hours** and **last 7 days** are rolling time periods (they do not reset at midnight). The **preceding 6 days** exclude the latest 24 hours. A daily average does not imply that runs occurred at regular intervals.
+
+            ## 1. 🔎 What Changed
+
+            - **Automation:** The automation name, direction symbol, and its percentage change in recorded runs compared with its own previous daily average.
+            - **Previous daily average:** Recorded runs in the preceding 6 days divided by 6.
+            - **Last 24 hours:** Actual recorded runs in the latest rolling 24-hour period.
+            - **Activity Share:** The automation's percentage of all runs in the preceding 6 days → the corresponding share in the latest 24 hours. A share can change even if the automation's own run count does not, because total system activity can change.
+
+            ### Current detection thresholds
+
+            - 🔺 **Increase:** At least {{ surge }} times the previous daily average (an increase of {{ increase_pct | round(2) }}% or more).
+            - 🔻 **Decrease:** At most {{ drop }} times the previous daily average (a decrease of {{ decrease_pct | round(2) }}% or more).
+            - 🆕 **Newly observed:** Recorded runs in the latest 24 hours, but none in the preceding 6 days. This does not necessarily mean the automation was newly created.
+            - ⛔ **No recent runs:** Recorded activity in the preceding 6 days, but zero runs in the latest 24 hours. This is not proof of a failure.
+
+            For any of these indicators, the absolute difference must also be at least **{{ difference }} runs**. This avoids drawing attention to large percentage changes in very small counts. It also means that a quiet automation can stop altogether without being flagged.
+
+            ### 🔬 Evidence
+
+            Open **Evidence** under the table to see what lies behind each flag. Click an automation's name to open its traces.
+
+            - **Date columns:** Recorded runs in seven rolling 24-hour periods, each ending on the date shown. The last column, in bold, is the latest 24 hours.
+            - **Typical day:** The middle value (median) of the preceding 6 days. Unlike an average, one unusual day hardly moves it.
+            - ✅ **Strong:** Today is clearly different from all 6 days, or the automation started or changed part-way through them.
+            - 🟡 **Mixed:** Some of the 6 days were similar to today, or the automation normally varies too much for today to stand out.
+            - ⚠️ **Weak:** One or more unusual days moved the average. Today is close to a typical day.
+
+            A verdict describes the pattern, not the cause, and never adds or removes a flag. A note appears if the automation is switched off, missing or has stopped running.
+
+            Read the daily counts as well as the flag: a recently added automation can slow down while still showing 🔺, because it is compared with days before it existed.
+
+            ## 2. ⚙️ Consistently Busy
+
+            ### What qualifies an automation as consistently busy?
+
+            An automation must meet all three conditions:
+
+            1. Run at least **{{ minimum }} times per rolling 24-hour period** on at least **{{ days }} of the last 7 days**.
+            2. Run at least **{{ minimum }} times in the latest 24 hours**.
+            3. Not meet any of the anomaly detection criteria explained in the What Changed section above.
+
+            These conditions identify sustained high activity rather than a temporary surge. They do not mean the automation is inefficient.
+
+            ### Column definitions
+
+            - **Automation:** The name of an automation satisfying all three conditions above.
+            - **Daily average:** Its total runs over the last 7 days divided by 7.
+            - **Busy days:** Number of rolling 24-hour periods meeting the minimum run threshold. For example, 7/7 means all seven met it.
+            - **Activity Share:** Its 7-day runs divided by all recorded 7-day runs, multiplied by 100.
+            - **Cumulative Share:** Combined 7-day Activity Share of this automation and all listed above it. Calculated from unrounded run counts. The last row shows the total share of the listed consistently busy automations, not necessarily 100%.
+
+            ### Why {{ minimum }} runs per day?
+
+            The selected average interval is **{{ interval }} minutes**.
+
+            (24 hours/day × 60 minutes/hour) ÷ ({{ interval }} minutes/interval)
+            {% if 1440 % interval == 0 %}
+            = **{{ minimum }} intervals/day**
+            {% else %}
+            ≈ {{ (1440 / interval) | round(2) }} intervals/day, rounded up to **{{ minimum }} runs/day**.
+            {% endif %}
+
+            An automation reaching this threshold runs at least once every {{ interval }} minutes on average; its actual triggers may be irregular. This is a practical review threshold, not a Home Assistant performance limit.
+
+            ### Why {{ days }} out of 7 days?
+
+            Requiring the threshold on at least {{ days }} of the last 7 rolling 24-hour periods identifies sustained activity, while allowing for normal variation when fewer than 7 days are required. The latest 24 hours must also meet the threshold.
+
+            ## 3. 🤖 Automation Runs
+
+            - **Rank:** Position in the displayed list, sorted by the configured ranking period (24 hours or 7 days).
+            - **Automation:** The name of the automation.
+            - **Runs 24 Hr:** Number of its recorded runs in the latest 24 hours.
+            - **24 Hr Share:** Its latest 24-hour runs divided by all recorded runs in that period, multiplied by 100.
+            - **24 Hr Cum. %:** The combined 24-hour share of this row and all rows above it.
+            - **7 Day Cum. %:** The combined 7-day share of this row and all rows above it, in the displayed ranking order.
+            - **Runs not shown:** Total runs belonging to automations outside the displayed list. They are still included in overall totals and percentage denominators.
+
+            ## 4. Interpreting the results
+
+            **Skipped log lines:** a few damaged lines, such as one cut off by a power loss, are left out of the counts and reported on the dashboard. If too many are damaged, the scan is rejected and the dashboard gives the reason.
+
+            High execution frequency is not necessarily inefficient. For example, a monitoring heartbeat may have a valid reason to run every minute. An activity anomaly is a reason to investigate, not a confirmed fault. No significant change does not prove correct operation.
+
+            A busy automation may merit review; confirm its purpose and required responsiveness before changing its triggers. Activity shares describe proportions of recorded events, not processor load.
+
+            The current thresholds come from the read-only configuration sensor. Change them only in the monitoring package; the dashboard and this Help notification will use the same values when refreshed or opened.
+            {% endif %}

@@ -1,0 +1,69 @@
+# ============================================================
+# PACKAGE: Automation Activity Monitor Log Cleanup
+# REVISION: R02 — 28 December 2026
+# Filename: /config/packages/automation_activity_monitor_log_cleanup.yaml
+# ============================================================
+#
+# 🧭 PURPOSE
+#   • Keep the last 60 days of the automation activity log.
+#   • Delete older entries every night at 02:30.
+#
+# ⚠️ PERMANENT DELETION
+#   • Deleted entries cannot be recovered.
+#   • The FIRST run removes all history older than 60 days.
+#   • Copy the log elsewhere first to keep that history.
+#
+# 🏷️ ENTITIES CREATED
+#   • automation.automation_activity_audit_clean_up_log
+#   • shell_command.automation_activity_log_cleanup (action)
+#
+# 📁 REQUIRED FILE
+#   • /config/z_file_notifications/automation_activity_audit.log
+#   • This path appears twice in the command below; change both.
+#
+# 🔧 CONFIGURATION
+#   • 60 days = 5184000 seconds. Enough for a 30-day comparison.
+#   • Expect roughly 100 bytes per run: about 70 MB at 11,000 runs a day.
+#   • Do not go below 7 days (604800), or the 7-day figures
+#     will be too low.
+#
+# 📦 INSTALLATION / ROLLBACK
+#   • Install with automation_activity_monitor.yaml.
+#   • Validate configuration before restart.
+#   • To roll back, remove this file and restart. Deleted log
+#     entries are not restored.
+#
+# 🧪 ACCEPTANCE / TROUBLESHOOTING
+#   • Run shell_command.automation_activity_log_cleanup from
+#     Developer tools > Actions.
+#   • Confirm the oldest log entry is no more than 60 days old.
+#   • Confirm new automation runs are still being logged.
+#
+# 📝 REVISION HISTORY
+#   • R01 — 27 Dec 2026: initial nightly cleanup, 10 days kept.
+#   • R02 — 28 Dec 2026: keep 60 days; run at 02:30 instead of 03:17.
+# ============================================================
+
+# 🧹 COMMAND: Remove entries older than 60 days
+shell_command:
+  automation_activity_log_cleanup: |-
+    awk -v cutoff="$(date -d "@$(( $(date +%s) - 5184000 ))" '+%Y-%m-%d %H:%M:%S')" '
+      / [|] entity_id=/ {
+        split($0, a, " [|] entity_id=");
+        if (substr(a[1], length(a[1]) - 18) < cutoff) next;
+      }
+      { print }
+    ' /config/z_file_notifications/automation_activity_audit.log > /tmp/automation_activity_audit.tmp &&
+    cat /tmp/automation_activity_audit.tmp > /config/z_file_notifications/automation_activity_audit.log &&
+    rm /tmp/automation_activity_audit.tmp
+
+# 🕒 AUTOMATION: Run the cleanup every night at 02:30
+automation:
+  - alias: Automation Activity Audit - Clean Up Log
+    id: automation_activity_audit_clean_up_log
+    mode: single
+    triggers:
+      - trigger: time
+        at: "02:30:00"
+    actions:
+      - action: shell_command.automation_activity_log_cleanup
