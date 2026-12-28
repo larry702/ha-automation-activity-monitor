@@ -1,0 +1,16 @@
+# Private Home Assistant files: never publish these
+secrets.yaml
+.storage/
+*.db
+*.db-*
+
+# Logs list automation names and run times
+*.log
+*.log.*
+
+# Local clutter
+*.zip
+*.bak
+*.tmp
+.DS_Store
+Thumbs.db
